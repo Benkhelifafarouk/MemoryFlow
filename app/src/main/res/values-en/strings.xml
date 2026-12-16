@@ -314,4 +314,16 @@ die Verantwortung = the responsibility</string>
     <string name="card_weak">Weak</string>
     <string name="card_state_review">Review</string>
     <string name="card_state_mastered">Mastered</string>
+
+    <!-- Add / edit hints for wrong and weak words -->
+    <string name="hint_edit_action">Add / Edit hint</string>
+    <string name="hint_edit_action_short">Hint</string>
+    <string name="hint_edit_title">Card hints</string>
+    <string name="hint_edit_word">%1$s → %2$s</string>
+    <string name="hint_edit_subtitle">Two optional hints shown when you ask for a hint during a quiz. Save them now and they are used from the next review on.</string>
+    <string name="hint_edit_saved_for">Hints saved: %1$s</string>
+    <string name="hint_edit_current">Current hint: %1$s</string>
+    <string name="hint_edit_none">No hint yet</string>
+    <string name="msg_hints_saved">Hints saved</string>
+    <string name="msg_hints_failed">Could not save the hints</string>
 </resources>

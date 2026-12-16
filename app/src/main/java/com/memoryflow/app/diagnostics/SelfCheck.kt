@@ -13,6 +13,7 @@ import com.memoryflow.app.io.XlsxReader
 import com.memoryflow.app.io.XlsxWriter
 import com.memoryflow.app.notify.SelectionPolicy
 import com.memoryflow.app.review.AnswerEvaluator
+import com.memoryflow.app.review.FairQueue
 import com.memoryflow.app.review.SessionBuilder
 import java.io.ByteArrayOutputStream
 
@@ -263,8 +264,9 @@ class SelfCheck(private val context: Context) {
             }
         }
 
-        // 18. Session caps: new words are introduced in small batches, weak words first
-        check(out, "Session caps and weak priority") {
+        // 18. Session caps: new words are introduced in small batches, weak words are spread
+        // through the session instead of filling its head (fair mixing, never first-only).
+        check(out, "Session caps and fair weak mixing") {
             val now4 = System.currentTimeMillis()
             val pool = (1..60).map { i ->
                 Card(id = i.toLong(), deckId = 999L, front = "Wort$i", back = "كلمة$i", state = CardState.NEW, due = now4, createdAt = now4)
@@ -291,8 +293,72 @@ class SelfCheck(private val context: Context) {
                 now = now4,
                 weakOnly = false
             )
-            val weakFirst = ordered.take(3).all { it.weakCount > 0 }
-            if (capped && weakFirst) pass("60 new -> 20 in session, weak words first") else fail("size=${session.size} weakFirst=$weakFirst")
+            val weakTotal = ordered.count { it.weakCount > 0 }
+            // Fair mixing: the session opens with regular cards, no two weak cards are adjacent
+            // and weak cards stay within the 40 % ceiling instead of taking over the head.
+            val regularFirst = ordered.take(2).all { it.weakCount == 0 }
+            val noAdjacentWeak = ordered.zipWithNext().none { (a, b) -> a.weakCount > 0 && b.weakCount > 0 }
+            val weakShareOk = weakTotal in 1..FairQueue.weakQuota(ordered.size)
+            val keptAll = ordered.size == 13
+            if (capped && regularFirst && noAdjacentWeak && weakShareOk && keptAll) {
+                pass("60 new -> 20 capped; 10 due + 3 weak -> weak spread ($weakTotal/${ordered.size})")
+            } else {
+                fail("size=${session.size} regularFirst=$regularFirst noAdjacent=$noAdjacentWeak weakShare=$weakTotal/${ordered.size} kept=$keptAll")
+            }
+        }
+
+        // 18b. Hints can be added or edited on a card straight from the weak-word flow.
+        check(out, "Add / edit hints saves immediately") {
+            val now5 = System.currentTimeMillis()
+            val hintDeck = repo.createDeck("Hint test", active = false)
+            val hintCardId = repo.insertCard(
+                Card(
+                    deckId = hintDeck,
+                    front = "der Hinweis",
+                    back = "التلميح",
+                    hint1 = "يبدأ بـ H",
+                    hint2 = "",
+                    state = CardState.REVIEW,
+                    due = now5,
+                    lastReview = now5 - 3 * 86_400_000L,
+                    createdAt = now5
+                )
+            )
+            repo.grade(hintCardId, Grades.AGAIN, "", 0, practice = false, now = now5)
+            val before = repo.card(hintCardId)
+            val saved = repo.updateCardHints(hintCardId, "  كلمة مؤنثة تبدأ بـ H \n", "جمعها Hinweise")
+            val after = repo.card(hintCardId)
+            val keptSchedule = before != null && after != null && after.due == before.due && after.weakCount == before.weakCount
+            val ok = saved && after != null && after.hint1 == "كلمة مؤنثة تبدأ بـ H" && after.hint2 == "جمعها Hinweise" && keptSchedule
+            if (ok) pass("hint1/hint2 updated, schedule untouched") else fail("saved=$saved hint1=${after?.hint1} hint2=${after?.hint2} kept=$keptSchedule")
+        }
+
+        // 18c. The same card is never asked twice in a row (no same-day loop).
+        check(out, "No immediate repeat after a wrong answer") {
+            val now6 = System.currentTimeMillis()
+            val pool = (1..5).map { i ->
+                Card(
+                    id = 500L + i,
+                    deckId = 999L,
+                    front = "Wort$i",
+                    back = "كلمة$i",
+                    state = CardState.REVIEW,
+                    due = now6 - 1000,
+                    lastReview = now6 - 5 * 86_400_000L,
+                    createdAt = now6
+                )
+            }
+            val slots = SessionBuilder.buildSlots(pool, emptyMap(), emptyMap(), 0, 0, now6, weakOnly = false)
+            val afterWrong = SessionBuilder.afterAnswer(slots, 0, again = true, now = now6)
+            val picked = FairQueue.pickFirstAllowed(
+                slots = afterWrong,
+                now = now6,
+                lastAnsweredId = slots[0].cardId,
+                failedIds = setOf(slots[0].cardId),
+                lastAttemptIndex = mapOf(slots[0].cardId to 1)
+            )
+            val ok = picked != null && picked.cardId != slots[0].cardId
+            if (ok) pass("wrong card re-queued at the end, next pick is ${picked?.cardId}") else fail("next pick was the same card")
         }
 
         // 19. Persistence across a database reopen

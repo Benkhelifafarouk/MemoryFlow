@@ -152,6 +152,29 @@ class FsrsTest {
         assertEquals(5, outcome.reps)
         assertEquals(1, outcome.lapses)
         assertTrue(outcome.stability <= 30.0)
+        // "Again" comes back at the next local midnight, not 24 h later: a card failed at
+        // 23:30 must be due again tomorrow morning, not slide to the day after tomorrow.
+        assertEquals(ReviewScheduler.nextLocalDayStart(now), outcome.due)
+        assertTrue(outcome.due > now)
+    }
+
+    @Test
+    fun `next local day start is the midnight after the given instant`() {
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = now
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 23)
+        cal.set(java.util.Calendar.MINUTE, 30)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        val lateEvening = cal.timeInMillis
+        val next = ReviewScheduler.nextLocalDayStart(lateEvening)
+        val check = java.util.Calendar.getInstance()
+        check.timeInMillis = next
+        assertEquals(0, check.get(java.util.Calendar.HOUR_OF_DAY))
+        assertEquals(0, check.get(java.util.Calendar.MINUTE))
+        assertEquals(0, check.get(java.util.Calendar.SECOND))
+        assertTrue(next > lateEvening)
+        assertTrue(next - lateEvening <= 24 * 3600 * 1000L)
     }
 
     @Test

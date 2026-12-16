@@ -185,20 +185,39 @@ object ReviewScheduler {
         }
 
         var interval = Fsrs.nextIntervalDays(stability, desiredRetention)
-        // A failed card should come back tomorrow rather than later.
+        // A failed card comes back tomorrow rather than later. It is due at the next local
+        // midnight, not "24 hours from now", so it never slips to the day after.
         if (g == Grades.AGAIN) interval = 1
+
+        val dueAt = if (g == Grades.AGAIN) {
+            nextLocalDayStart(nowMillis)
+        } else {
+            nowMillis + interval * DAY_MS
+        }
 
         return ReviewOutcome(
             state = state,
             stability = stability,
             difficulty = difficulty,
             intervalDays = interval,
-            due = nowMillis + interval * DAY_MS,
+            due = dueAt,
             elapsedDays = elapsedDays,
             reps = card.reps + 1,
             lapses = lapses,
             correct = g != Grades.AGAIN
         )
+    }
+
+    /** Start of the next local calendar day (local midnight), used as the due time of a lapse. */
+    fun nextLocalDayStart(nowMillis: Long): Long {
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = nowMillis
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+        return cal.timeInMillis
     }
 
     /** Current estimated probability of recall for a card, used for the retention estimate. */

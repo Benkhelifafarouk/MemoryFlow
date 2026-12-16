@@ -268,3 +268,68 @@ worse than none, as requested.
 
 No phone or emulator: the new buttons, the four-option quiz and the notification action were not
 run on a device. The 20-check self-test on the phone covers the data side.
+
+---
+
+## 11. Update 1.3 — fair scheduling and in-place hint editing
+
+### Problem 1 — the same first-day words came back every day
+
+Root causes found in the code:
+
+* `SessionBuilder` put every weak word (`weak_count > 0`) at the head of a session, and
+  `Repository.dueCards` sorted weak words first, so the daily cap was eaten by the same
+  failed words again and again.
+* `ReviewEngine.pickNext` always took the top weak card, with no per-day share, no cooldown
+  and no per-card limit.
+* A card graded `Again` was due at `now + 24 h` (sliding one day later every evening) and
+  nothing prevented the same card from being offered again in the very next notification.
+* The notification flow never logged the follow-up question it posted after an answer, so
+  the daily notification counters were under-counted.
+
+Fixes:
+
+| Area | Change |
+| --- | --- |
+| `review/FairQueue.kt` *(new)* | pure rules: 2 h no-repeat window, 30 min `Again` cooldown, weak ceiling 40 %, failed share 40 %, `markFailed` (slot spacing), `pickFirstAllowed`, `normalizeHints` (trim, collapse spaces, max 280 chars) |
+| `review/SessionBuilder.kt` | `SessionSlot` + `SessionKind`; regular due + new cards alternate first, weak words are spread one at a time (never adjacent, never before the first two regular cards), capped at 40 % of the final session (fixed point); `afterAnswer` re-queues a missed card at the END of the session |
+| `notify/SelectionPolicy.kt` | `KIND_WEAK` / `KIND_REQUEUE`, daily weak budget 40 %, re-ask budget 40 %, max 2 asks per card per local day |
+| `notify/ReviewEngine.kt` | `DailyUsage`; pick order: regular due → new (within caps) → weak (inside its share, outside cooldown) → re-ask (inside its share) → random; blocked set = excluded + just answered + recently notified + recently answered in-app; no card twice inside 2 h |
+| `notify/NotificationFlow.kt` | logs the follow-up question too; excludes the just-answered card; prunes stale rows once per local day |
+| `fsrs/Fsrs.kt` | `Again` is due at the next local midnight (`nextLocalDayStart`), not `now + 24 h` |
+| `data/Db.kt` | DB version 3: `session_items` table (one row per answered card of an in-app session) with v2 → v3 migration |
+| `data/Repository.kt` | `updateCardHints` (only `hint1`/`hint2`, never touches the schedule), `session_items` helpers, `recentlyNotifiedCardIds`, `recentSessionCardIds`, `notificationsTodayForCard`, `notificationsToday(dayStart, kind)`, `resetDailyStateIfNeeded`, `closeSessions(now)`; `pendingSession()` ignores in-app rows (`notification_id = -1`) |
+| `ui/screens/ReviewScreen.kt` | records every attempt in `session_items`, refreshes the shown card from SQLite after each grade and after a hint edit |
+
+Daily counters are all derived from timestamps against `Repository.startOfDay(now)` (device
+local time zone), so every cap resets by itself at local midnight; the daily job only prunes
+rows older than 40 local days. Answered cards advance `due`/`stability`/`difficulty`/`reps`
+through the normal FSRS-5 transition, and the session row is closed on every answer.
+
+### Problem 2 — add / edit hints for wrong and weak words
+
+* New Material 3 dialog `ui/components/HintEditDialog.kt`: Hint 1 + Hint 2 fields (max 280
+  chars), prefilled with the current hints, saves straight to SQLite via
+  `Repository.updateCardHints`.
+* Shown after a wrong answer / "I don't know" / third hint on the review screen, with the
+  word just missed (button: **إضافة تلميح / تعديل التلميح**), and the current hint or
+  "no hint yet" line above it.
+* Shown on the Home screen weak-words list (each weak word now shows its hints and a hint
+  button) and on every weak card in the deck detail card list.
+* Localised in Arabic (RTL, default), English and German: 12 new strings per locale.
+
+### Verified
+
+* `gradlew testDebugUnitTest`: **108 tests, 0 failures, 0 errors, 0 skipped**
+  (`FairQueueTest` 11, `SessionBuilderTest` 13, `SelectionPolicyTest` 13, `FsrsTest` 20, plus
+  the existing 51).
+* `gradlew assembleDebug` and `gradlew assembleRelease`: **BUILD SUCCESSFUL**.
+* `aapt2 dump badging`: `com.memoryflow.app` versionCode 4, versionName 1.3, minSdk 26, targetSdk 34.
+* APK SHA-256 (debug): `a0a8e17e0b824fdd424a89ae85a0ae3befa084647edaa4463fb4360ae2f29a2c`
+* APK SHA-256 (release): `18e483d80248d35e1cad5c2fa1c73637396592fd68b4ad9cae58e3fdacbecae2`
+
+### Not verified
+
+No phone or emulator: the dialog, the new buttons and the notification flow were compiled and
+unit tested on the JVM only. The 22-check self-test in the app covers hints, fair mixing and
+no-immediate-repeat on a real SQLite database.

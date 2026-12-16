@@ -8,6 +8,7 @@ import com.memoryflow.app.data.ReviewSession
 import com.memoryflow.app.fsrs.Grades
 import com.memoryflow.app.fsrs.ReviewOutcome
 import com.memoryflow.app.review.AnswerEvaluator
+import com.memoryflow.app.review.FairQueue
 
 data class SelectedCard(val card: Card, val deck: Deck, val kind: String)
 
@@ -23,6 +24,17 @@ data class Feedback(
     val practice: Boolean = false
 )
 
+/** What today's notifications already consumed, so weak/re-ask cards stay inside their share. */
+data class DailyUsage(
+    val dayStart: Long,
+    val reviewsByDeck: Map<Long, Int>,
+    val newByDeck: Map<Long, Int>,
+    val newAllDecks: Int,
+    val answersToday: Int,
+    val weakToday: Int,
+    val repeatsToday: Int
+)
+
 /**
  * Shared learning logic for the notification flow and the in-app review screen.
  * Both paths call [submit] so a grade always produces exactly one database transition.
@@ -36,43 +48,122 @@ class ReviewEngine(private val context: Context) {
 
     fun activeDecks(): List<Deck> = repo.decks().filter { SelectionPolicy.isDeckEligible(it) }
 
+    fun usage(active: List<Deck>, now: Long): DailyUsage {
+        val dayStart = Repository.startOfDay(now)
+        val reviewsByDeck = active.associate { it.id to repo.studiedToday(it.id, dayStart) }
+        val newByDeck = active.associate { it.id to repo.newStudiedToday(it.id, dayStart) }
+        return DailyUsage(
+            dayStart = dayStart,
+            reviewsByDeck = reviewsByDeck,
+            newByDeck = newByDeck,
+            newAllDecks = newByDeck.values.sum(),
+            answersToday = repo.answersToday(dayStart),
+            weakToday = repo.notificationsToday(dayStart, SelectionPolicy.KIND_WEAK),
+            repeatsToday = repo.notificationsToday(dayStart, SelectionPolicy.KIND_REQUEUE)
+        )
+    }
+
     /**
-     * Picks the next card following the documented priority:
-     * due reviews -> new cards (within per-deck and global caps) -> optional random practice.
+     * Picks the next card following the fair priority:
+     *  1. due cards that are not weak (they carry the schedule forward),
+     *  2. new cards (within per-deck and global caps),
+     *  3. weak words (failed before) only while they stay inside [SelectionPolicy.WEAK_BUDGET_SHARE]
+     *     of today's question budget and are not cooling down after an "Again",
+     *  4. re-asks of cards already asked today, only inside [SelectionPolicy.REPEAT_BUDGET_SHARE].
+     *
+     * Whatever the priority, the same card is never asked twice inside
+     * [FairQueue.NO_REPEAT_WINDOW_MS], never asked back-to-back (unless nothing else is left and
+     * its cooldown is over), and never more than [SelectionPolicy.MAX_ASKS_PER_CARD_PER_DAY]
+     * times in one day.
      */
-    fun pickNext(now: Long = System.currentTimeMillis(), exclude: Set<Long> = emptySet()): SelectedCard? {
+    fun pickNext(
+        now: Long = System.currentTimeMillis(),
+        exclude: Set<Long> = emptySet(),
+        lastAnsweredCardId: Long? = null
+    ): SelectedCard? {
         if (!settings.learningMode) return null
         val active = activeDecks()
         if (active.isEmpty()) return null
 
         val dayStart = Repository.startOfDay(now)
         val deckById = active.associateBy { it.id }
-        val reviewedToday = active.associate { it.id to repo.studiedToday(it.id, dayStart) }
+        val deckIds = active.map { it.id }
+        val u = usage(active, now)
+        val maxQ = settings.maxQuestionsPerDay
 
-        val due = repo.dueCards(active.map { it.id }, now, 60)
-            .filter { it.id !in exclude }
-            .firstOrNull { card ->
-                val deck = deckById[card.deckId]
-                deck != null && SelectionPolicy.canReviewMore(deck, reviewedToday[card.deckId] ?: 0)
-            }
+        val recentCutoff = now - FairQueue.NO_REPEAT_WINDOW_MS
+        val blocked = HashSet<Long>()
+        blocked.addAll(exclude)
+        if (lastAnsweredCardId != null) blocked.add(lastAnsweredCardId)
+        blocked.addAll(repo.recentlyNotifiedCardIds(recentCutoff))
+        blocked.addAll(repo.recentSessionCardIds(recentCutoff))
+
+        val askCapBlocked = HashSet<Long>()
+        fun withinAskCap(card: Card): Boolean = run {
+            if (card.id in askCapBlocked) return@run false
+            val ok = SelectionPolicy.canAskCardAgainToday(repo.notificationsTodayForCard(card.id, dayStart))
+            if (!ok) askCapBlocked.add(card.id)
+            ok
+        }
+        fun deckAllows(card: Card): Boolean {
+            val deck = deckById[card.deckId] ?: return false
+            return SelectionPolicy.canReviewMore(deck, u.reviewsByDeck[card.deckId] ?: 0)
+        }
+
+        // 1) Due cards that are not weak words.
+        val due = repo.dueCards(deckIds, now, 120)
+            .filter { it.id !in blocked && it.weakCount == 0 && withinAskCap(it) }
+            .firstOrNull { deckAllows(it) }
         if (due != null) {
             return SelectedCard(due, deckById.getValue(due.deckId), SelectionPolicy.KIND_SCHEDULED)
         }
 
-        var newTodayAll = active.sumOf { repo.newStudiedToday(it.id, dayStart) }
+        // 2) New cards, respecting per-deck and global caps.
+        var newTodayAll = u.newAllDecks
         for (deck in active.sortedBy { it.sortOrder }) {
-            if (!SelectionPolicy.canIntroduceNew(deck, repo.newStudiedToday(deck.id, dayStart), newTodayAll, settings.newPerDayGlobal)) {
+            if (!SelectionPolicy.canIntroduceNew(deck, u.newByDeck[deck.id] ?: 0, newTodayAll, settings.newPerDayGlobal)) {
                 continue
             }
-            val candidate = repo.newCards(deck.id, 5).firstOrNull { it.id !in exclude }
+            val candidate = repo.newCards(deck.id, 8).firstOrNull { it.id !in blocked && withinAskCap(it) }
             if (candidate != null) {
                 newTodayAll += 1
                 return SelectedCard(candidate, deck, SelectionPolicy.KIND_NEW)
             }
         }
 
+        // 3) Weak words (due again, outside their cooldown) while the daily weak share allows it.
+        if (SelectionPolicy.canUseWeakSlot(u.weakToday, maxQ)) {
+            val weak = repo.dueCards(deckIds, now, 120)
+                .filter { it.id !in blocked && it.weakCount > 0 && withinAskCap(it) }
+                .filter { !FairQueue.isCoolingDown(it, now) }
+                .firstOrNull { deckAllows(it) }
+            if (weak != null) {
+                val kind = if (repo.notificationsTodayForCard(weak.id, dayStart) > 0) {
+                    SelectionPolicy.KIND_REQUEUE
+                } else {
+                    SelectionPolicy.KIND_WEAK
+                }
+                return SelectedCard(weak, deckById.getValue(weak.deckId), kind)
+            }
+        }
+
+        // 4) Re-asks of cards that are already due today (weak words still waiting on their
+        //    cooldown or over the weak share). Only inside the repeat share, so a single failed
+        //    card can never loop the whole day.
+        if (SelectionPolicy.canUseRepeatSlot(u.repeatsToday, maxQ)) {
+            val repeat = repo.dueCards(deckIds, now, 120)
+                .filter { it.id !in blocked && withinAskCap(it) && deckAllows(it) }
+                .firstOrNull { !FairQueue.isCoolingDown(it, now) }
+            if (repeat != null) {
+                return SelectedCard(repeat, deckById.getValue(repeat.deckId), SelectionPolicy.KIND_REQUEUE)
+            }
+        }
+
+        // 5) Optional random practice (does not touch the FSRS schedule).
         if (settings.randomEnabled) {
-            val random = repo.randomCards(active.map { it.id }, 8).firstOrNull { it.id !in exclude }
+            val random = repo.randomCards(deckIds, 12).firstOrNull {
+                it.id !in blocked && it.id !in exclude && (lastAnsweredCardId == null || it.id != lastAnsweredCardId)
+            }
             if (random != null) {
                 val deck = deckById[random.deckId] ?: return null
                 return SelectedCard(random, deck, SelectionPolicy.KIND_RANDOM)

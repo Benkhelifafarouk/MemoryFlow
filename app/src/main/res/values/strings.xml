@@ -330,4 +330,16 @@ die Verantwortung = المسؤولية</string>
     <string name="card_weak">ضعيفة</string>
     <string name="card_state_review">مراجعة</string>
     <string name="card_state_mastered">متقنة</string>
+
+    <!-- Add / edit hints for wrong and weak words -->
+    <string name="hint_edit_action">إضافة تلميح / تعديل التلميح</string>
+    <string name="hint_edit_action_short">تلميح</string>
+    <string name="hint_edit_title">تلميحات البطاقة</string>
+    <string name="hint_edit_word">%1$s ← %2$s</string>
+    <string name="hint_edit_subtitle">تلميحان اختياريان يظهران عند طلب التلميح أثناء الاختبار. احفظهما الآن وسيُستخدمان في المرات القادمة.</string>
+    <string name="hint_edit_saved_for">تم حفظ التلميحات: %1$s</string>
+    <string name="hint_edit_current">التلميح الحالي: %1$s</string>
+    <string name="hint_edit_none">لا يوجد تلميح بعد</string>
+    <string name="msg_hints_saved">تم حفظ التلميحات</string>
+    <string name="msg_hints_failed">تعذّر حفظ التلميحات</string>
 </resources>

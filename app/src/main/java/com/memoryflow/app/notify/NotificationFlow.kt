@@ -24,6 +24,7 @@ class NotificationFlow(context: Context) {
 
     /** Proactive notification (called by the worker). Returns true when a question was posted. */
     fun postProactive(now: Long = System.currentTimeMillis()): Boolean {
+        repo.resetDailyStateIfNeeded(now)
         val active = repo.decks().filter { SelectionPolicy.isDeckEligible(it) }
         val dayStart = Repository.startOfDay(now)
         val allowed = SelectionPolicy.shouldPost(
@@ -47,7 +48,8 @@ class NotificationFlow(context: Context) {
             cardId = selected.card.id,
             deckId = selected.deck.id,
             kind = selected.kind,
-            notificationId = NotificationPresenter.NOTIFICATION_ID
+            notificationId = NotificationPresenter.NOTIFICATION_ID,
+            now = now
         )
         repo.logNotification(selected.card.id, selected.kind, now)
         settings.lastNotificationAt = now
@@ -118,7 +120,8 @@ class NotificationFlow(context: Context) {
 
     /** Shows the result and immediately offers the next eligible card in the same notification. */
     fun continueAfter(feedback: Feedback, excludeCardId: Long? = null, now: Long = System.currentTimeMillis()) {
-        repo.closeSessions()
+        repo.closeSessions(now)
+        repo.resetDailyStateIfNeeded(now)
         val ctx = localized()
         val dayStart = Repository.startOfDay(now)
         val active = repo.decks().filter { SelectionPolicy.isDeckEligible(it) }
@@ -127,7 +130,12 @@ class NotificationFlow(context: Context) {
             settings.learningMode &&
             repo.answersToday(dayStart) < settings.maxQuestionsPerDay
 
-        val selected = if (budgetLeft) engine.pickNext(now, exclude = setOfNotNull(excludeCardId)) else null
+        // The card just answered is never offered again right away: it is excluded, and the
+        // engine additionally applies the no-repeat window, the Again cooldown and the daily
+        // weak/re-ask shares.
+        val selected = if (budgetLeft) {
+            engine.pickNext(now, exclude = setOfNotNull(excludeCardId), lastAnsweredCardId = excludeCardId)
+        } else null
         if (selected == null) {
             val due = repo.dueCount(active.map { it.id }, now)
             presenter().showDone(
@@ -141,8 +149,11 @@ class NotificationFlow(context: Context) {
             cardId = selected.card.id,
             deckId = selected.deck.id,
             kind = selected.kind,
-            notificationId = NotificationPresenter.NOTIFICATION_ID
+            notificationId = NotificationPresenter.NOTIFICATION_ID,
+            now = now
         )
+        repo.logNotification(selected.card.id, selected.kind, now)
+        settings.lastNotificationAt = now
         presenter().showQuestion(
             deckName = selected.deck.name,
             question = selected.card.front,

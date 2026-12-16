@@ -93,6 +93,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_ONBOARDING, false)
         set(value) = prefs.edit().putBoolean(KEY_ONBOARDING, value).apply()
 
+    /** Local midnight of the last day whose stale rows were pruned (see Repository.resetDailyStateIfNeeded). */
+    var lastDailyResetAt: Long
+        get() = prefs.getLong(KEY_LAST_DAILY_RESET, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_DAILY_RESET, value).apply()
+
     fun hourIn(now: Calendar = Calendar.getInstance()): Int = now.get(Calendar.HOUR_OF_DAY)
 
     /** True when [now] falls inside quiet hours (supports windows crossing midnight). */
@@ -147,6 +152,7 @@ class SettingsStore(context: Context) {
         private const val KEY_LAST_NOTIF = "last_notification_at"
         private const val KEY_LAST_QUEUE = "last_queue_at"
         private const val KEY_ONBOARDING = "onboarding_done"
+        private const val KEY_LAST_DAILY_RESET = "last_daily_reset_at"
 
         const val THEME_SYSTEM = "system"
         const val THEME_LIGHT = "light"

@@ -122,7 +122,8 @@ fun AppRoot(
                     onOpenDecks = { stack = listOf(Screen.Home, Screen.Decks) },
                     onOpenAdd = { addScreenDeckId = null; stack = listOf(Screen.Home, Screen.Add) },
                     onToggleLearning = { vm.setLearningMode(!state.settings.learningMode) },
-                    onToggleDeck = { deck, active -> vm.toggleDeck(deck, active) }
+                    onToggleDeck = { deck, active -> vm.toggleDeck(deck, active) },
+                    onSaveHint = { cardId, h1, h2 -> vm.updateCardHints(cardId, h1, h2) }
                 )
 
                 Screen.Decks -> DecksScreen(

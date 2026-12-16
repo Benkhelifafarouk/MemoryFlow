@@ -2,6 +2,7 @@ package com.memoryflow.app
 
 import com.memoryflow.app.data.Deck
 import com.memoryflow.app.notify.SelectionPolicy
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,5 +96,63 @@ class SelectionPolicyTest {
         val justNow = now - 60_000L
         assertFalse(post(lastNotifiedAt = justNow))
         assertTrue(post(lastNotifiedAt = now - 31 * 60_000L))
+    }
+
+    @Test
+    fun `weak words get at most forty percent of the daily question budget`() {
+        assertEquals(12, SelectionPolicy.weakBudget(30))
+        assertEquals(0, SelectionPolicy.weakBudget(0))
+        assertTrue(SelectionPolicy.canUseWeakSlot(11, 30))
+        assertFalse(SelectionPolicy.canUseWeakSlot(12, 30))
+        assertFalse(SelectionPolicy.canUseWeakSlot(13, 30))
+    }
+
+    @Test
+    fun `re-asks of cards already asked today get at most forty percent of the budget`() {
+        assertEquals(12, SelectionPolicy.repeatBudget(30))
+        assertTrue(SelectionPolicy.canUseRepeatSlot(11, 30))
+        assertFalse(SelectionPolicy.canUseRepeatSlot(12, 30))
+    }
+
+    @Test
+    fun `a card may be asked at most twice per local day`() {
+        assertTrue(SelectionPolicy.canAskCardAgainToday(0))
+        assertTrue(SelectionPolicy.canAskCardAgainToday(1))
+        assertFalse(SelectionPolicy.canAskCardAgainToday(2))
+        assertFalse(SelectionPolicy.canAskCardAgainToday(5))
+        assertEquals(2, SelectionPolicy.MAX_ASKS_PER_CARD_PER_DAY)
+    }
+
+    @Test
+    fun `a weak card that keeps failing cannot take every slot`() {
+        // 30 questions/day. Simulate one stubborn card being picked whenever it is allowed:
+        // it may only be asked twice per day, and the weak / re-ask pools each stop at 40 %.
+        var weakUsed = 0
+        var repeatUsed = 0
+        var asksOfSameCard = 0
+        var questions = 0
+        while (questions < 30) {
+            if (!SelectionPolicy.canAskCardAgainToday(asksOfSameCard)) break
+            val usedWeak = SelectionPolicy.canUseWeakSlot(weakUsed, 30)
+            val usedRepeat = SelectionPolicy.canUseRepeatSlot(repeatUsed, 30)
+            if (!usedWeak && !usedRepeat) break
+            if (usedWeak) weakUsed++
+            if (usedRepeat) repeatUsed++
+            asksOfSameCard++
+            questions++
+        }
+        assertEquals(SelectionPolicy.MAX_ASKS_PER_CARD_PER_DAY, asksOfSameCard)
+        assertTrue(asksOfSameCard < 30)
+        assertTrue(weakUsed <= SelectionPolicy.weakBudget(30))
+        assertTrue(repeatUsed <= SelectionPolicy.repeatBudget(30))
+        // Even with the budgets fully open, the same card is never asked a third time today.
+        assertFalse(SelectionPolicy.canAskCardAgainToday(asksOfSameCard))
+    }
+
+    @Test
+    fun `weak and re-ask kinds are distinct so their budgets can be counted separately`() {
+        assertEquals("WEAK", SelectionPolicy.KIND_WEAK)
+        assertEquals("REQUEUE", SelectionPolicy.KIND_REQUEUE)
+        assertTrue(SelectionPolicy.KIND_WEAK != SelectionPolicy.KIND_REQUEUE)
     }
 }

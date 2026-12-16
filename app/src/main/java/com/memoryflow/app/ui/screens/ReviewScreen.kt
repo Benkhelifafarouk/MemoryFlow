@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -25,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,14 +40,19 @@ import com.memoryflow.app.data.CardState
 import com.memoryflow.app.data.CardType
 import com.memoryflow.app.fsrs.Grades
 import com.memoryflow.app.review.AnswerEvaluator
+import com.memoryflow.app.review.FairQueue
+import com.memoryflow.app.review.SessionBuilder
+import com.memoryflow.app.review.SessionSlot
 import com.memoryflow.app.ui.AppUiState
 import com.memoryflow.app.ui.AppViewModel
 import com.memoryflow.app.ui.ReviewQueueData
 import com.memoryflow.app.ui.components.EmptyState
 import com.memoryflow.app.ui.components.GlowCard
+import com.memoryflow.app.ui.components.HintEditDialog
 import com.memoryflow.app.ui.components.Pill
 import com.memoryflow.app.ui.theme.Mint
 import com.memoryflow.app.ui.theme.Rose
+import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 /** The four simple question kinds, rotated per card so sessions do not feel identical. */
@@ -69,22 +77,53 @@ fun ReviewScreen(
     onBack: () -> Unit
 ) {
     var queueData by remember { mutableStateOf<ReviewQueueData?>(null) }
+    var slots by remember { mutableStateOf<List<SessionSlot>>(emptyList()) }
     var index by remember { mutableIntStateOf(0) }
     var answer by remember { mutableStateOf("") }
     var hintsUsed by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf<PendingFeedback?>(null) }
     var selectedChoice by remember { mutableStateOf<String?>(null) }
+    // The card object currently shown, refreshed from SQLite whenever the visible slot changes
+    // and after every grade, so edited hints and the fresh FSRS state are what the user sees.
+    var liveCard by remember { mutableStateOf<Card?>(null) }
+    var failedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var attemptIndexes by remember { mutableStateOf<Map<Long, Int>>(emptyMap()) }
+    var hintEditing by remember { mutableStateOf(false) }
     val seed = remember { Random.nextInt(1, 9999) }
+    val scope = rememberCoroutineScope()
+    val sessionId = queueData?.sessionId ?: 0L
+    val currentSlotCard = slots.getOrNull(index)?.card
 
     LaunchedEffect(deckId, weakOnly, state.decks.size) {
         val current = queueData
         if (current != null && current.cards.isNotEmpty()) return@LaunchedEffect
-        queueData = vm.reviewQueue(deckId, weakOnly)
+        val loaded = vm.reviewQueue(deckId, weakOnly)
+        queueData = loaded
+        slots = loaded.cards.map { SessionSlot(it) }
+        index = 0
+        answer = ""
+        hintsUsed = 0
+        feedback = null
+        selectedChoice = null
+        failedIds = emptySet()
+        attemptIndexes = emptyMap()
+        liveCard = loaded.cards.firstOrNull()
     }
 
-    val queue = queueData?.cards ?: emptyList()
+    // Refresh the shown card from the database whenever the visible slot changes.
+    LaunchedEffect(currentSlotCard?.id, index) {
+        val slotCard = currentSlotCard
+        if (slotCard == null) {
+            liveCard = null
+        } else {
+            liveCard = vm.freshCard(slotCard.id) ?: slotCard
+        }
+    }
+
+    val queue = slots.map { it.card }
     val pool = queueData?.pool ?: emptyList()
-    val card = queue.getOrNull(index)
+    // Before the first refresh completes, fall back to the slot card so the question renders.
+    val card = liveCard ?: currentSlotCard
     val deckName = card?.let { c -> state.decks.firstOrNull { it.id == c.deckId }?.name } ?: ""
 
     val kind: Kind = if (card != null) questionKind(card, pool, seed) else Kind.TYPED
@@ -101,6 +140,42 @@ fun ReviewScreen(
         card == null -> ""
         kind == Kind.REVERSE || kind == Kind.CHOICE_REVERSE -> card.front
         else -> card.back
+    }
+
+    /**
+     * Records one graded attempt and prepares the re-queue rules for the next question:
+     * a wrong answer ("Again" / "I don't know" / third hint) puts the card back at the END of
+     * the session, never in the very next slot, and at most 40 % of the session may be
+     * re-queued cards (see [FairQueue.markFailed]). A right answer retires the card.
+     */
+    fun onGraded(cardId: Long, deckId: Long, rating: Int) {
+        val now = System.currentTimeMillis()
+        val wrong = rating == Grades.AGAIN
+        // Re-queue the missed card at the END of the session (never the next slot) before
+        // the next index is shown; the spacing rules live in FairQueue.markFailed.
+        slots = SessionBuilder.afterAnswer(slots, index, wrong, now)
+        scope.launch {
+            if (sessionId > 0L) {
+                vm.recordAnswer(sessionId, cardId, deckId, !wrong, now)
+                failedIds = vm.sessionFailedIds(sessionId)
+                attemptIndexes = vm.sessionAttemptIndexes(sessionId)
+            } else if (wrong) {
+                failedIds = failedIds + cardId
+                attemptIndexes = attemptIndexes + (cardId to ((attemptIndexes[cardId] ?: 0) + 1))
+            }
+            // Show the card with its fresh due date / weak counter in the feedback state.
+            vm.freshCard(cardId)?.let { fresh ->
+                if (liveCard?.id == cardId) liveCard = fresh
+            }
+        }
+    }
+
+    fun goNext() {
+        index += 1
+        answer = ""
+        hintsUsed = 0
+        feedback = null
+        selectedChoice = null
     }
 
     LazyColumn(
@@ -223,6 +298,7 @@ fun ReviewScreen(
                                     val correctPick = option == expected
                                     val rating = if (correctPick) AnswerEvaluator.gradeFor(1.0, hintsUsed) else Grades.AGAIN
                                     vm.grade(card.id, rating, option, hintsUsed)
+                                    onGraded(card.id, card.deckId, rating)
                                     feedback = PendingFeedback(
                                         correct = correctPick,
                                         rating = rating,
@@ -263,6 +339,7 @@ fun ReviewScreen(
                                 val rating = if (evaluation.score < 0.40) Grades.AGAIN
                                 else AnswerEvaluator.gradeFor(evaluation.score, hintsUsed)
                                 vm.grade(card.id, rating, answer, hintsUsed)
+                                onGraded(card.id, card.deckId, rating)
                                 feedback = PendingFeedback(
                                     correct = rating != Grades.AGAIN,
                                     rating = rating,
@@ -280,6 +357,7 @@ fun ReviewScreen(
                         onClick = {
                             if (hintsUsed >= 2) {
                                 vm.grade(card.id, Grades.AGAIN, "", 3)
+                                onGraded(card.id, card.deckId, Grades.AGAIN)
                                 feedback = PendingFeedback(
                                     correct = false,
                                     rating = Grades.AGAIN,
@@ -299,6 +377,7 @@ fun ReviewScreen(
                     // "I don't know": reveal the answer, fail the card, mark it as a weak word.
                     TextButton(onClick = {
                         vm.grade(card.id, Grades.AGAIN, "", hintsUsed)
+                        onGraded(card.id, card.deckId, Grades.AGAIN)
                         feedback = PendingFeedback(
                             correct = false,
                             rating = Grades.AGAIN,
@@ -354,6 +433,31 @@ fun ReviewScreen(
                             color = Rose
                         )
                     }
+
+                    // Wrong / "I don't know" / third hint: let the user add or edit the hints of
+                    // the word just missed, right here, before moving on.
+                    if (!f.correct) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = when {
+                                card.hint1.isNotBlank() -> stringResource(R.string.hint_edit_current, card.hint1)
+                                card.hint2.isNotBlank() -> stringResource(R.string.hint_edit_current, card.hint2)
+                                else -> stringResource(R.string.hint_edit_none)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { hintEditing = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Filled.Edit, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.hint_edit_action))
+                        }
+                    }
+
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = stringResource(R.string.review_rating, ratingName(f.rating)),
@@ -361,13 +465,7 @@ fun ReviewScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = {
-                        index += 1
-                        answer = ""
-                        hintsUsed = 0
-                        feedback = null
-                        selectedChoice = null
-                    }) {
+                    Button(onClick = { goNext() }) {
                         Text(stringResource(R.string.review_next))
                     }
                 }
@@ -375,6 +473,22 @@ fun ReviewScreen(
         }
 
         item { Spacer(Modifier.height(24.dp)) }
+    }
+
+    if (hintEditing && card != null) {
+        HintEditDialog(
+            word = card.front,
+            meaning = card.back,
+            initialHint1 = card.hint1,
+            initialHint2 = card.hint2,
+            onDismiss = { hintEditing = false },
+            onSave = { h1, h2 ->
+                hintEditing = false
+                vm.updateCardHints(card.id, h1, h2) {
+                    scope.launch { liveCard = vm.freshCard(card.id) ?: card }
+                }
+            }
+        )
     }
 }
 

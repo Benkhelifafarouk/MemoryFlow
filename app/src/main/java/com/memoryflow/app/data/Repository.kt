@@ -221,18 +221,117 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
         db.writableDatabase.update("cards", values, "id = ?", arrayOf(cardId.toString()))
     }
 
-    /** The words the user explicitly does not know, strongest first. */
+    /**
+     * The weak words of the given decks (weak counter > 0), strongest first.
+     * When [dueOnly] is true only the words that are due right now are returned: this is the
+     * weak-only review session, which must not ask a word twice in one day or immediately
+     * after it was answered. [includeFresh] additionally returns words that were failed but
+     * are resting on their Again cooldown (used by the Home list so a new weak word shows up
+     * right away).
+     */
     @Synchronized
-    fun weakCards(deckIds: List<Long>, limit: Int): List<Card> {
+    fun weakCards(deckIds: List<Long>, limit: Int, dueOnly: Boolean = false, includeFresh: Boolean = false): List<Card> {
         if (deckIds.isEmpty() || limit <= 0) return emptyList()
         val placeholders = deckIds.joinToString(",") { "?" }
         val list = ArrayList<Card>()
+        val where = StringBuilder("suspended = 0 AND back != '' AND weak_count > 0 AND deck_id IN ($placeholders)")
+        val args = ArrayList<String>()
+        args.addAll(deckIds.map { it.toString() })
+        if (dueOnly || includeFresh) {
+            val now = System.currentTimeMillis()
+            where.append(" AND (due <= ?")
+            args.add(now.toString())
+            if (includeFresh) {
+                val cutoff = now - com.memoryflow.app.review.FairQueue.NO_REPEAT_WINDOW_MS
+                where.append(" OR last_review = 0 OR last_review < ?")
+                args.add(cutoff.toString())
+            }
+            where.append(")")
+        }
+        args.add(limit.toString())
         db.readableDatabase.rawQuery(
-            "SELECT * FROM cards WHERE suspended = 0 AND back != '' AND weak_count > 0 " +
-                "AND deck_id IN ($placeholders) ORDER BY weak_count DESC, due ASC LIMIT ?",
-            (deckIds.map { it.toString() } + limit.toString()).toTypedArray()
+            "SELECT * FROM cards WHERE $where ORDER BY weak_count DESC, due ASC LIMIT ?",
+            args.toTypedArray()
         ).use { c -> while (c.moveToNext()) list.add(mapCard(c)) }
         return list
+    }
+
+    /** Ids of the cards that were already asked (and failed) inside the current in-app session. */
+    @Synchronized
+    fun sessionFailedCardIds(sessionId: Long): Set<Long> {
+        if (sessionId <= 0L) return emptySet()
+        val ids = HashSet<Long>()
+        db.readableDatabase.rawQuery(
+            "SELECT card_id FROM session_items WHERE session_id = ? AND answered = 1 AND correct = 0",
+            arrayOf(sessionId.toString())
+        ).use { c -> while (c.moveToNext()) ids.add(c.getLong(0)) }
+        return ids
+    }
+
+    /** Wrong attempts per card inside one in-app session (drives the re-queue spacing). */
+    @Synchronized
+    fun sessionAttemptIndexes(sessionId: Long): Map<Long, Int> {
+        if (sessionId <= 0L) return emptyMap()
+        val map = HashMap<Long, Int>()
+        db.readableDatabase.rawQuery(
+            "SELECT card_id, COUNT(*) AS n FROM session_items WHERE session_id = ? AND answered = 1 AND correct = 0 GROUP BY card_id",
+            arrayOf(sessionId.toString())
+        ).use { c -> while (c.moveToNext()) map[c.getLong(0)] = c.getInt(1) }
+        return map
+    }
+
+    /**
+     * Records one answered card of an in-app session. Every attempt (right or wrong, including
+     * re-queued attempts) is a row, so the failure count per card is exact.
+     */
+    @Synchronized
+    fun recordSessionAnswer(sessionId: Long, cardId: Long, deckId: Long, correct: Boolean, at: Long = System.currentTimeMillis()): Long {
+        if (sessionId <= 0L) return -1L
+        return db.writableDatabase.insert("session_items", null, ContentValues().apply {
+            put("session_id", sessionId)
+            put("card_id", cardId)
+            put("deck_id", deckId)
+            put("answered", 1)
+            put("correct", if (correct) 1 else 0)
+            put("answered_at", at)
+        })
+    }
+
+    @Synchronized
+    fun deleteSessionItems(sessionId: Long) {
+        if (sessionId <= 0L) return
+        db.writableDatabase.delete("session_items", "session_id = ?", arrayOf(sessionId.toString()))
+    }
+
+    /** Last time a card was answered inside an in-app session (0 when never). */
+    @Synchronized
+    fun lastSessionAnswerAt(sessionId: Long, cardId: Long): Long {
+        if (sessionId <= 0L) return 0L
+        return db.readableDatabase.rawQuery(
+            "SELECT MAX(answered_at) FROM session_items WHERE session_id = ? AND card_id = ? AND answered = 1",
+            arrayOf(sessionId.toString(), cardId.toString())
+        ).use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else 0L }
+    }
+
+    /** Ids of cards answered inside an in-app session since [since] (answered_at >= since). */
+    @Synchronized
+    fun recentSessionCardIds(since: Long): Set<Long> {
+        val ids = HashSet<Long>()
+        db.readableDatabase.rawQuery(
+            "SELECT DISTINCT card_id FROM session_items WHERE answered = 1 AND answered_at >= ?",
+            arrayOf(since.toString())
+        ).use { c -> while (c.moveToNext()) ids.add(c.getLong(0)) }
+        return ids
+    }
+
+    /** Ids of cards that were asked recently through notifications (not answered yet or just shown). */
+    @Synchronized
+    fun recentlyNotifiedCardIds(since: Long): Set<Long> {
+        val ids = HashSet<Long>()
+        db.readableDatabase.rawQuery(
+            "SELECT DISTINCT card_id FROM notifications WHERE at >= ?", arrayOf(since.toString())
+        ).use { c -> while (c.moveToNext()) ids.add(c.getLong(0)) }
+        return ids
     }
 
     @Synchronized
@@ -296,7 +395,7 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
     // ------------------------------------------------------------------
 
     @Synchronized
-    fun applyOutcome(card: Card, outcome: ReviewOutcome) {
+    fun applyOutcome(card: Card, outcome: ReviewOutcome, now: Long = System.currentTimeMillis()) {
         val values = ContentValues().apply {
             put("state", outcome.state)
             put("stability", outcome.stability)
@@ -304,9 +403,24 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
             put("due", outcome.due)
             put("reps", outcome.reps)
             put("lapses", outcome.lapses)
-            put("last_review", System.currentTimeMillis())
+            put("last_review", now)
         }
         db.writableDatabase.update("cards", values, "id = ?", arrayOf(card.id.toString()))
+    }
+
+    /**
+     * Saves only the two hint columns of a card. Used by the "Add / Edit hint" dialog in the
+     * review screen, the weak-words list and the deck card list, so a hint edit can never
+     * overwrite the FSRS schedule or the weak counter.
+     */
+    @Synchronized
+    fun updateCardHints(cardId: Long, hint1: String, hint2: String): Boolean {
+        val (clean1, clean2) = com.memoryflow.app.review.FairQueue.normalizeHints(hint1, hint2)
+        val values = ContentValues().apply {
+            put("hint1", clean1)
+            put("hint2", clean2)
+        }
+        return db.writableDatabase.update("cards", values, "id = ?", arrayOf(cardId.toString())) > 0
     }
 
     @Synchronized
@@ -379,7 +493,7 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
         }
 
         val outcome = ReviewScheduler.review(card, grade, now, settings.desiredRetention.toDouble())
-        applyOutcome(card, outcome)
+        applyOutcome(card, outcome, now)
         insertReview(
             ReviewLog(
                 cardId = card.id,
@@ -572,7 +686,13 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
     // ------------------------------------------------------------------
 
     @Synchronized
-    fun createSession(cardId: Long, deckId: Long, kind: String, notificationId: Int): Long =
+    fun createSession(
+        cardId: Long,
+        deckId: Long,
+        kind: String,
+        notificationId: Int,
+        now: Long = System.currentTimeMillis()
+    ): Long =
         db.writableDatabase.insert("sessions", null, ContentValues().apply {
             put("card_id", cardId)
             put("deck_id", deckId)
@@ -580,15 +700,20 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
             put("hint_count", 0)
             put("answered", 0)
             put("correct", 0)
-            put("created_at", System.currentTimeMillis())
+            put("created_at", now)
             put("answered_at", 0L)
             put("notification_id", notificationId)
         })
 
+    /**
+     * The single unanswered notification question, if any (the newest one).
+     * In-app session rows (notification_id = -1) are not notification questions and are
+     * ignored, so they can never block or be mistaken for a pending notification.
+     */
     @Synchronized
     fun pendingSession(): ReviewSession? {
         db.readableDatabase.rawQuery(
-            "SELECT * FROM sessions WHERE answered = 0 ORDER BY created_at DESC LIMIT 1", null
+            "SELECT * FROM sessions WHERE answered = 0 AND notification_id != -1 ORDER BY created_at DESC LIMIT 1", null
         ).use { c ->
             return if (c.moveToFirst()) {
                 ReviewSession(
@@ -620,14 +745,52 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
         db.writableDatabase.update("sessions", values, "id = ?", arrayOf(session.id.toString()))
     }
 
+    /**
+     * Deletes the session rows that are finished. "Closed" means answered, or given up after
+     * the worker TTL expired. Any older row that is still flagged as open (for example left
+     * behind by a killed process) is closed as well, so the "one open question" invariant can
+     * never be broken by stale rows.
+     */
     @Synchronized
-    fun closeSessions() {
-        db.writableDatabase.delete("sessions", "answered = 1", null)
+    fun closeSessions(now: Long = System.currentTimeMillis()) {
+        val dbw = db.writableDatabase
+        dbw.delete("sessions", "answered = 1", null)
+        val staleCutoff = now - STALE_SESSION_MS
+        dbw.delete("sessions", "created_at < ?", arrayOf(staleCutoff.toString()))
     }
+
+    /**
+     * Daily counters (reviews, notifications, sessions) are all derived from timestamps against
+     * [startOfDay] in the device's local time zone, so every cap resets by itself at local
+     * midnight without a destructive reset job. This only prunes rows that can no longer
+     * influence any counter (older than 40 local days) and is called by the periodic worker.
+     */
+    @Synchronized
+    fun resetDailyStateIfNeeded(now: Long = System.currentTimeMillis()): Boolean {
+        val dbw = db.writableDatabase
+        val last = settings.lastDailyResetAt
+        val today = startOfDay(now)
+        if (last >= today) return false
+        val keepFrom = startOfDay(now - 39L * ReviewScheduler.DAY_MS)
+        dbw.delete("session_items", "answered_at > 0 AND answered_at < ?", arrayOf(keepFrom.toString()))
+        dbw.delete("notifications", "at < ?", arrayOf(keepFrom.toString()))
+        settings.lastDailyResetAt = today
+        return true
+    }
+
+    /** Cards asked today (answered or not): caps how many times one card may be re-asked in a day. */
+    @Synchronized
+    fun notificationsTodayForCard(cardId: Long, dayStart: Long): Int =
+        count("SELECT COUNT(*) FROM notifications WHERE card_id = ? AND at >= ?", cardId, dayStart)
 
     @Synchronized
     fun notificationsToday(dayStart: Long): Int =
         count("SELECT COUNT(*) FROM notifications WHERE at >= ?", dayStart)
+
+    /** Questions of one kind posted today (WEAK / REQUEUE), used for the daily fair-share budgets. */
+    @Synchronized
+    fun notificationsToday(dayStart: Long, kind: String): Int =
+        count("SELECT COUNT(*) FROM notifications WHERE at >= ? AND kind = ?", dayStart, kind)
 
     /** How many *new* cards of this deck were introduced today (drives the per-deck new-card cap). */
     @Synchronized
@@ -749,7 +912,12 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
         /** Separate instance on its own database file, used by the diagnostic self-check. */
         fun scratch(context: Context, dbName: String): Repository = Repository(context.applicationContext, dbName)
 
-        fun startOfDay(millis: Long): Long {
+    /**
+     * Local midnight of the day containing [millis], in the device's current time zone.
+     * Every daily cap compares timestamps with this value, so all counters reset together at
+     * local midnight (and follow DST / time-zone changes).
+     */
+    fun startOfDay(millis: Long): Long {
             val cal = Calendar.getInstance()
             cal.timeInMillis = millis
             cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -760,6 +928,9 @@ class Repository private constructor(context: Context, dbName: String = Db.DB_NA
         }
 
         fun daysBetween(from: Long, to: Long): Int = max(0, ((to - from) / ReviewScheduler.DAY_MS).toInt())
+
+        /** A session row older than this is considered abandoned even if its flag still says open. */
+        const val STALE_SESSION_MS = 6 * 60 * 60 * 1000L
     }
 
     fun close() {

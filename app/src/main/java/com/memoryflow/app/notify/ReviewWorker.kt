@@ -17,6 +17,7 @@ class ReviewWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         try {
             val repo = Repository.get(applicationContext)
             val now = System.currentTimeMillis()
+            repo.resetDailyStateIfNeeded(now)
             val pending = repo.pendingSession()
             if (pending != null) {
                 if (now - pending.createdAt < PENDING_TTL_MS) {

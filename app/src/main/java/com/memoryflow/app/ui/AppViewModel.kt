@@ -40,7 +40,15 @@ data class ImportPreview(
     val total: Int get() = cards.size
 }
 
-data class ReviewQueueData(val cards: List<Card>, val pool: List<Card>)
+data class ReviewQueueData(
+    val cards: List<Card>,
+    val pool: List<Card>,
+    /** Row id of the `sessions` row that groups this in-app session (0 when none was created). */
+    val sessionId: Long = 0L
+)
+
+/** One weak word shown in the Home list, with its current hints so the hint dialog opens filled. */
+data class WeakWordItem(val id: Long, val front: String, val back: String, val hint1: String, val hint2: String)
 
 data class AppUiState(
     val loading: Boolean = true,
@@ -57,7 +65,9 @@ data class AppUiState(
     val checks: List<CheckResult> = emptyList(),
     /** Weak words inside the currently active groups (what the weak session will drill). */
     val activeWeak: Int = 0,
-    val weakPreview: List<String> = emptyList()
+    val weakPreview: List<String> = emptyList(),
+    /** The weak words themselves, so the Home list can edit their hints in place. */
+    val weakCards: List<WeakWordItem> = emptyList()
 ) {
     val activeDecks: List<Deck> get() = decks.filter { it.isActive }
 }
@@ -85,6 +95,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val stats = decks.associate { it.id to repo.deckStats(it.id, now) }
         val activeIds = decks.filter { it.isActive }.map { it.id }
         val activeWeak = decks.filter { it.isActive }.sumOf { stats[it.id]?.weak ?: 0 }
+        // includeFresh: a word that just failed is still resting on its Again cooldown, but it
+        // must show up in the Home list right away so a hint can be added to it.
+        val weakList = if (activeIds.isEmpty()) emptyList() else repo.weakCards(activeIds, 30, includeFresh = true)
         _state.value.copy(
             loading = false,
             decks = decks,
@@ -95,8 +108,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             pending = repo.pendingSession(),
             recent = repo.reviews(null, now - 7L * 24 * 3600 * 1000, 30),
             activeWeak = activeWeak,
-            weakPreview = if (activeIds.isEmpty()) emptyList()
-            else repo.weakCards(activeIds, 6).map { it.front }
+            weakPreview = weakList.take(6).map { it.front },
+            weakCards = weakList.map { WeakWordItem(it.id, it.front, it.back, it.hint1, it.hint2) }
         )
     }
 
@@ -212,7 +225,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .filter { card -> !card.suspended && card.back.isNotBlank() }
         val dayStart = Repository.startOfDay(now)
         val studied = deckIds.associateWith { repo.newStudiedToday(it, dayStart) }
-        val session = SessionBuilder.build(
+        val slots = SessionBuilder.buildSlots(
             pool = pool,
             deckNewCaps = deckIds.mapNotNull { id -> repo.deck(id)?.let { id to it.newPerDay } }.toMap(),
             newStudiedToday = studied,
@@ -221,7 +234,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             now = now,
             weakOnly = weakOnly
         )
-        ReviewQueueData(session, pool)
+        val first = slots.firstOrNull()?.card
+        // One `sessions` row per in-app session groups its `session_items` answers (failure
+        // counts, re-queue spacing). It is never a notification session, so it does not
+        // compete with the "one open notification question" invariant.
+        val sessionId = if (first != null) {
+            repo.createSession(
+                cardId = first.id,
+                deckId = first.deckId,
+                kind = if (weakOnly) "IN_APP_WEAK" else "IN_APP",
+                notificationId = -1,
+                now = now
+            )
+        } else 0L
+        ReviewQueueData(slots.map { it.card }, pool, sessionId)
+    }
+
+    /** Loads one card fresh from SQLite (the card object held by the session may be stale). */
+    suspend fun freshCard(cardId: Long): Card? = withContext(Dispatchers.IO) { repo.card(cardId) }
+
+    /**
+     * Grades one in-app attempt and records it in `session_items` so the screen knows which
+     * cards failed inside this session and how far apart they may come back.
+     */
+    suspend fun recordAnswer(sessionId: Long, cardId: Long, deckId: Long, correct: Boolean, at: Long = System.currentTimeMillis()) {
+        withContext(Dispatchers.IO) { repo.recordSessionAnswer(sessionId, cardId, deckId, correct, at) }
+    }
+
+    suspend fun sessionFailedIds(sessionId: Long): Set<Long> = withContext(Dispatchers.IO) { repo.sessionFailedCardIds(sessionId) }
+
+    suspend fun sessionAttemptIndexes(sessionId: Long): Map<Long, Int> = withContext(Dispatchers.IO) { repo.sessionAttemptIndexes(sessionId) }
+
+    /**
+     * Saves Hint 1 and Hint 2 immediately to SQLite (only the two hint columns are touched,
+     * the FSRS schedule and the weak counter stay exactly as they are).
+     */
+    fun updateCardHints(cardId: Long, hint1: String, hint2: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) { repo.updateCardHints(cardId, hint1, hint2) }
+            _state.value = buildState()
+            message(text(if (saved) R.string.msg_hints_saved else R.string.msg_hints_failed))
+            onDone()
+        }
     }
 
     fun addCard(

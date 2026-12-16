@@ -48,6 +48,7 @@ import com.memoryflow.app.data.Deck
 import com.memoryflow.app.ui.AppUiState
 import com.memoryflow.app.ui.AppViewModel
 import com.memoryflow.app.ui.components.GlowCard
+import com.memoryflow.app.ui.components.HintEditDialog
 import com.memoryflow.app.ui.components.Pill
 import com.memoryflow.app.ui.components.RetentionBar
 import com.memoryflow.app.ui.components.StatTile
@@ -84,6 +85,7 @@ fun DeckDetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Card?>(null) }
+    var hintEditing by remember { mutableStateOf<Card?>(null) }
 
     LaunchedEffect(deckId, reload, state.overall.totalCards) {
         cards = vm.cardsOf(deckId)
@@ -284,6 +286,28 @@ fun DeckDetailScreen(
                                     )
                                 }
                             }
+                            // Weak cards get a direct hint action: add or edit Hint 1 / Hint 2
+                            // on the spot, saved straight to SQLite.
+                            if (card.weakCount > 0) {
+                                Spacer(Modifier.height(4.dp))
+                                TextButton(
+                                    onClick = { hintEditing = card },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Edit,
+                                        contentDescription = null,
+                                        tint = Rose,
+                                        modifier = Modifier.width(16.dp).height(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = stringResource(R.string.hint_edit_action),
+                                        color = Rose,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
                         }
                         IconButton(onClick = { editing = card }) {
                             Icon(
@@ -379,6 +403,21 @@ fun DeckDetailScreen(
             onSave = { front, back, h1, h2, explanation ->
                 vm.updateCard(cardBeingEdited, front, back, h1, h2, explanation) { reload += 1 }
                 editing = null
+            }
+        )
+    }
+
+    val cardHintsBeingEdited = hintEditing
+    if (cardHintsBeingEdited != null) {
+        HintEditDialog(
+            word = cardHintsBeingEdited.front,
+            meaning = cardHintsBeingEdited.back,
+            initialHint1 = cardHintsBeingEdited.hint1,
+            initialHint2 = cardHintsBeingEdited.hint2,
+            onDismiss = { hintEditing = null },
+            onSave = { h1, h2 ->
+                hintEditing = null
+                vm.updateCardHints(cardHintsBeingEdited.id, h1, h2) { reload += 1 }
             }
         )
     }

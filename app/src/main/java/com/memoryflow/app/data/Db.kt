@@ -115,6 +115,29 @@ class Db(context: Context, name: String = DB_NAME) : SQLiteOpenHelper(context.ap
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_notifications_at ON notifications(at)")
+        createSessionItems(db)
+    }
+
+    /**
+     * v3: one row per answered card of an in-app review session. The row keeps whether the
+     * attempt was wrong, which is what lets the session re-queue a missed card later instead
+     * of asking it again straight away.
+     */
+    private fun createSessionItems(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS session_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                card_id INTEGER NOT NULL,
+                deck_id INTEGER NOT NULL DEFAULT 0,
+                answered INTEGER NOT NULL DEFAULT 0,
+                correct INTEGER NOT NULL DEFAULT 0,
+                answered_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_session_items_session ON session_items(session_id, card_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -123,6 +146,8 @@ class Db(context: Context, name: String = DB_NAME) : SQLiteOpenHelper(context.ap
             when (version) {
                 // v1 -> v2: weak-word tracking ("I don't know" / failed answers).
                 1 -> db.execSQL("ALTER TABLE cards ADD COLUMN weak_count INTEGER NOT NULL DEFAULT 0")
+                // v2 -> v3: per-session answers (re-queue spacing, no same-day loops).
+                2 -> createSessionItems(db)
                 else -> Unit
             }
             version++
@@ -131,7 +156,7 @@ class Db(context: Context, name: String = DB_NAME) : SQLiteOpenHelper(context.ap
 
     companion object {
         const val DB_NAME = "memoryflow.db"
-        const val VERSION = 2
+        const val VERSION = 3
     }
 }
 

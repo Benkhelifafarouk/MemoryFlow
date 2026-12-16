@@ -314,4 +314,16 @@ die Verantwortung = the responsibility</string>
     <string name="card_weak">Schwach</string>
     <string name="card_state_review">Wiederholung</string>
     <string name="card_state_mastered">Gefestigt</string>
+
+    <!-- Add / edit hints for wrong and weak words -->
+    <string name="hint_edit_action">Hinweis hinzufügen / bearbeiten</string>
+    <string name="hint_edit_action_short">Hinweis</string>
+    <string name="hint_edit_title">Kartenhinweise</string>
+    <string name="hint_edit_word">%1$s → %2$s</string>
+    <string name="hint_edit_subtitle">Zwei optionale Hinweise, die beim Quiz auf Wunsch erscheinen. Jetzt speichern – sie werden ab der nächsten Wiederholung verwendet.</string>
+    <string name="hint_edit_saved_for">Hinweise gespeichert: %1$s</string>
+    <string name="hint_edit_current">Aktueller Hinweis: %1$s</string>
+    <string name="hint_edit_none">Noch kein Hinweis</string>
+    <string name="msg_hints_saved">Hinweise gespeichert</string>
+    <string name="msg_hints_failed">Hinweise konnten nicht gespeichert werden</string>
 </resources>

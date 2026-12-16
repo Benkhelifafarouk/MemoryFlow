@@ -15,11 +15,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,7 +40,9 @@ import com.memoryflow.app.data.Deck
 import com.memoryflow.app.data.ReviewLog
 import com.memoryflow.app.fsrs.Grades
 import com.memoryflow.app.ui.AppUiState
+import com.memoryflow.app.ui.WeakWordItem
 import com.memoryflow.app.ui.components.GlowCard
+import com.memoryflow.app.ui.components.HintEditDialog
 import com.memoryflow.app.ui.components.Pill
 import com.memoryflow.app.ui.components.PowerDial
 import com.memoryflow.app.ui.components.SectionTitle
@@ -57,11 +66,13 @@ fun HomeScreen(
     onOpenDecks: () -> Unit,
     onOpenAdd: () -> Unit,
     onToggleLearning: () -> Unit,
-    onToggleDeck: (Deck, Boolean) -> Unit
+    onToggleDeck: (Deck, Boolean) -> Unit,
+    onSaveHint: (Long, String, String) -> Unit = { _, _, _ -> }
 ) {
     val settings = state.settings
     val active = state.activeDecks
     val accents = listOf(Indigo, Cyan, Mint)
+    var hintTarget by remember { mutableStateOf<WeakWordItem?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -221,6 +232,49 @@ fun HomeScreen(
                         }
                     }
                 }
+                // The weak words themselves, each with a direct "Add / Edit hint" action so a
+                // hint can be written while the mistake is still fresh, without starting a quiz.
+                if (state.weakCards.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        state.weakCards.take(6).forEach { item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.front,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (item.hint1.isNotBlank() || item.hint2.isNotBlank()) {
+                                            listOf(item.hint1, item.hint2).filter { it.isNotBlank() }.joinToString(" · ")
+                                        } else {
+                                            stringResource(R.string.hint_edit_none)
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.hint1.isNotBlank() || item.hint2.isNotBlank()) {
+                                            MaterialTheme.colorScheme.secondary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                TextButton(onClick = { hintTarget = item }) {
+                                    Icon(Icons.Filled.Edit, contentDescription = null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(stringResource(R.string.hint_edit_action_short))
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -330,6 +384,21 @@ fun HomeScreen(
         }
 
         item { Spacer(Modifier.height(8.dp)) }
+    }
+
+    val editing = hintTarget
+    if (editing != null) {
+        HintEditDialog(
+            word = editing.front,
+            meaning = editing.back,
+            initialHint1 = editing.hint1,
+            initialHint2 = editing.hint2,
+            onDismiss = { hintTarget = null },
+            onSave = { h1, h2 ->
+                hintTarget = null
+                onSaveHint(editing.id, h1, h2)
+            }
+        )
     }
 }
 
